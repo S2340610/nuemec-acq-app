@@ -1,0 +1,14 @@
+.venv/
+build/
+dist/
+__pycache__/
+*.spec
+windows_app_build/
+*.zip
+*.rhs
+*.parquet
+*.npz
+.DS_Store
+tests/side_by_side_figures/
+tests/*.pdf
+*.log
