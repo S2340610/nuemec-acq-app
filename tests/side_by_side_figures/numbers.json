@@ -1,0 +1,179 @@
+{
+ "channels": [
+  22,
+  23,
+  24,
+  25,
+  26,
+  27,
+  28,
+  30
+ ],
+ "n_samples": 1200000,
+ "fs": 20000,
+ "rows": [
+  {
+   "name": "Filtered + median-referenced signal (notebook references_df vs app), after the first 100 ms",
+   "ok": true,
+   "diff": 1.52587890625e-05,
+   "note": "max |difference| in microvolts, 1198000 samples x 8 channels (the app stores float32); in the first 100 ms the notebook filter is still settling from zero state: up to 7.69 uV",
+   "status": "PASS"
+  },
+  {
+   "name": "CAP spike detection (cell 71: 0.5 SD, 1 ms apart, artefacts beyond 300 uV masked): spike times, every channel, from 100 ms to 5 ms before the end",
+   "ok": false,
+   "diff": 2.0,
+   "note": "306322 spikes in the notebook, 306270 in the app; inside that range 305779 and 305777, found by only one side: 2 (a peak within float32 rounding of the threshold; the app keeps the filtered signal in float32)",
+   "status": "NOTE"
+  },
+  {
+   "name": "Spatial spike correlation (cell 77): distance of every pair",
+   "ok": true,
+   "diff": 4.440892098500626e-16,
+   "note": "28 pairs",
+   "status": "PASS"
+  },
+  {
+   "name": "Spatial spike correlation (cell 77): value of every pair, notebook vs app",
+   "ok": false,
+   "diff": 0.6374983514667663,
+   "note": "DIFFERENT BY DESIGN. The notebook builds its spike trains from sample indices (spike_trains[ch] = CAP_indices) but bins them as if they were milliseconds: 1-sample bins over 0..60000, so only the first 3.0 s of the recording is used (1988 of 39584 spikes on the first channel). The app, like the Neural GUI, bins times in ms (1 ms bins) over the whole recording.",
+   "status": "NOTE"
+  },
+  {
+   "name": "Spatial spike correlation (cell 77): the notebook value reproduced with sample indices",
+   "ok": true,
+   "diff": 0.0,
+   "note": "confirms the explanation above: the same code on sample indices gives the notebook numbers exactly",
+   "status": "PASS"
+  },
+  {
+   "name": "Spatial spike correlation (cell 77): slope and intercept of the fit, notebook vs app",
+   "ok": false,
+   "diff": 0.6139459096795994,
+   "note": "notebook slope -0.00332, intercept 0.05764; app slope -0.00718, intercept 0.67159 (same reason)",
+   "status": "NOTE"
+  },
+  {
+   "name": "Directionality (cell 82): positive / negative lag counts per electrode distance",
+   "ok": true,
+   "diff": 0.0,
+   "note": "7 distances, +/-7 ms, 9559481 spike pairs",
+   "status": "PASS"
+  },
+  {
+   "name": "Rolling cross-correlation of two traces (cell 142): every lag and window",
+   "ok": true,
+   "diff": 0.004788342776009813,
+   "note": "channels 30 and 22, +/-5 ms, 10 ms windows, 1 ms step; 59991 windows compared (the notebook leaves 9 trailing columns empty)",
+   "status": "PASS"
+  },
+  {
+   "name": "Noise checker v3 on the real recording: short windows",
+   "ok": true,
+   "diff": 0.0,
+   "note": "21 columns compared",
+   "status": "PASS"
+  },
+  {
+   "name": "Noise checker v3 on the real recording: minutes",
+   "ok": true,
+   "diff": 0.0,
+   "note": "35 columns compared",
+   "status": "PASS"
+  },
+  {
+   "name": "Noise checker v3 on the real recording: channel QC",
+   "ok": true,
+   "diff": 0.0,
+   "note": "6 columns compared",
+   "status": "PASS"
+  }
+ ],
+ "spikes": [
+  {
+   "channel": 22,
+   "notebook": 39584,
+   "app": 39579,
+   "notebook_inside": 39516,
+   "app_inside": 39516,
+   "only_in_one": 0,
+   "identical": true
+  },
+  {
+   "channel": 23,
+   "notebook": 39768,
+   "app": 39760,
+   "notebook_inside": 39696,
+   "app_inside": 39696,
+   "only_in_one": 0,
+   "identical": true
+  },
+  {
+   "channel": 24,
+   "notebook": 39594,
+   "app": 39588,
+   "notebook_inside": 39522,
+   "app_inside": 39522,
+   "only_in_one": 0,
+   "identical": true
+  },
+  {
+   "channel": 25,
+   "notebook": 38894,
+   "app": 38887,
+   "notebook_inside": 38825,
+   "app_inside": 38825,
+   "only_in_one": 0,
+   "identical": true
+  },
+  {
+   "channel": 26,
+   "notebook": 38800,
+   "app": 38794,
+   "notebook_inside": 38733,
+   "app_inside": 38732,
+   "only_in_one": 1,
+   "identical": false
+  },
+  {
+   "channel": 27,
+   "notebook": 37188,
+   "app": 37182,
+   "notebook_inside": 37121,
+   "app_inside": 37120,
+   "only_in_one": 1,
+   "identical": false
+  },
+  {
+   "channel": 28,
+   "notebook": 36544,
+   "app": 36537,
+   "notebook_inside": 36482,
+   "app_inside": 36482,
+   "only_in_one": 0,
+   "identical": true
+  },
+  {
+   "channel": 30,
+   "notebook": 35950,
+   "app": 35943,
+   "notebook_inside": 35884,
+   "app_inside": 35884,
+   "only_in_one": 0,
+   "identical": true
+  }
+ ],
+ "spatial": {
+  "slope": -0.003320856354906559,
+  "intercept": 0.057643944208611186,
+  "max_corr": 0.0973274799030873,
+  "min_corr": 0.04409599928921815
+ },
+ "minute_label": [
+  "neural_possible_minute"
+ ],
+ "minute_label_notebook": [
+  "neural_possible_minute"
+ ]
+}

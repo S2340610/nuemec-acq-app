@@ -12,3 +12,6 @@ windows_app_build/
 tests/side_by_side_figures/
 tests/*.pdf
 *.log
+!*.spec
+!tests/side_by_side_figures/
+.DS_Store
