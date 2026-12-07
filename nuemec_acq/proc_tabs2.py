@@ -180,9 +180,9 @@ class NeuralCheckTab(NBTab):
         self.qc = pg.PlotWidget()
         self.qc.setLabel('left', 'Relative scale')
         self.qc.addLegend(offset=(-10, 10))
-        self.qc_view = _combo(['Relative to the median channel (notebook)', 'Absolute: RMS and MAD (µV)'])
-        self.qc_view.addItems(['Neurality per minute (notebook)', 'Minute activity: RMS power and peak (notebook)',
-                               'Minute structural features (notebook)', 'Minute-level interpretation (notebook)'])
+        self.qc_view = _combo(['Relative to the median channel', 'Absolute: RMS and MAD (µV)'])
+        self.qc_view.addItems(['Neurality per minute', 'Minute activity: RMS power and peak',
+                               'Minute structural features', 'Minute-level interpretation'])
         self.qc_view.setToolTip('The notebook plots every channel-quality measure divided by its median over the channels '
                                 '("Channel quality"); the absolute RMS and MAD in µV are also available. The last four '
                                 'are the minute-level plots of the notebook\'s noise checker (cell 46), multichannel only.')
@@ -216,7 +216,7 @@ class NeuralCheckTab(NBTab):
         self.bottom.addTab(self.table, 'Minutes')
         self.bottom.addTab(self.qctable, 'Channel quality')
         self.qc_hint = QtWidgets.QLabel(
-            'Channel quality (notebook): a good channel has moderate MAD, RMS and P99−P1, low extreme fraction and low flat '
+            'Channel quality: a good channel has moderate MAD, RMS and P99−P1, low extreme fraction and low flat '
             'fraction; a noisy channel has all of them high; a flat or dead channel has very low MAD/RMS with a high flat fraction.')
         self.qc_hint.setWordWrap(True)
         self.qc_hint.setStyleSheet('color: gray')
@@ -241,7 +241,7 @@ class NeuralCheckTab(NBTab):
     def _thr_text(self):
         cur, dflt = self._current()
         n = sum(1 for k, v in cur.items() if k != 'minute_length_s' and abs(float(v) - float(dflt[k])) > 1e-12)
-        self.btn_thr.setText('Thresholds… (notebook values)' if n == 0 else f'Thresholds… ({n} changed)')
+        self.btn_thr.setText('Thresholds…' if n == 0 else f'Thresholds… ({n} changed)')
 
     def edit_thresholds(self):
         cur, dflt = self._current()
@@ -576,7 +576,7 @@ class ClusterNBTab(NBTab):
     """K-means (raw features), GMM, HDBSCAN on the spike waveforms; embedding, quality, cluster firing rates."""
     name = 'clustering_notebook'
     summary_plots = ('scat', 'wave', 'rates', 'recon')
-    METHODS = ['K-means (notebook: raw features)', 'K-means (Neural GUI: standardised)', 'Gaussian mixture', 'HDBSCAN']
+    METHODS = ['K-means, raw features', 'K-means, standardised features', 'Gaussian mixture', 'HDBSCAN']
 
     def __init__(self, ctx):
         super().__init__(ctx)
@@ -1011,5 +1011,5 @@ class PropNBTab(NBTab):
             [[f'{s:.3f}'] + [f'{r["pi"][k][i]:.4f}' for k in keys] for i, s in enumerate(r['starts'])]
 
 
-NOTEBOOK_TABS = [(NeuralCheckTab, 'Neural Check'), (FiringTab, 'Firing Rate'), (ClusterNBTab, 'Clustering (notebook)'),
-                 (EventsTab, 'Multichannel Events'), (CrossCorrTab, 'Cross-correlation'), (PropNBTab, 'Propagation (notebook)')]
+NOTEBOOK_TABS = [(NeuralCheckTab, 'Neural Check'), (FiringTab, 'Firing Rate'), (ClusterNBTab, 'Clustering: K-means, GMM or HDBSCAN'),
+                 (EventsTab, 'Multichannel Events'), (CrossCorrTab, 'Cross-correlation'), (PropNBTab, 'Propagation: peak vs zero lag')]

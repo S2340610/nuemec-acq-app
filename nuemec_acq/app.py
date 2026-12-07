@@ -478,6 +478,8 @@ class MainWindow(QtWidgets.QMainWindow):
 def main():
     app = QtWidgets.QApplication(sys.argv)
     app.setApplicationName('Nuemec Acquisition')
+    from . import workers
+    app.aboutToQuit.connect(workers.shutdown_all)  # v0.9.16-17: quitting stops the detectors' worker processes
     w = MainWindow()
     w.show()
     sys.exit(app.exec())

@@ -22,6 +22,9 @@ from . import neural_check as NC
 
 UV = 0.195
 STREAM_CHUNK_S = 2.0      # Long recording: seconds read from the file and processed per step
+from . import mapdet as MD  # noqa: E402
+MAP_BACKLOG = max(3, MD.WORKERS)   # Long recording, map methods: pause reading while this many pieces are being
+                                   # computed (v0.9.16: one per worker process; was 3)
 OFFLINE_BYTES_PER_SAMPLE = 45   # Offline: measured peak memory per sample per channel of run_offline (plus the tabs)
 COLOURS = ['#4fc3f7', '#ff8a65', '#81c784', '#ba68c8', '#ffd54f', '#e57373', '#4db6ac', '#f06292', '#aed581',
            '#7986cb']
@@ -50,7 +53,7 @@ class ProcTab(Tab):
         return self.ctx.out_index()
 
 
-PROP_METHODS = ['Neural GUI: |R − L| / (R + L)', 'Notebook: peak vs zero lag']
+PROP_METHODS = ['Rolling propagation index |R − L| / (R + L)', 'Peak vs zero lag']
 
 
 def prop_method_box():
@@ -62,7 +65,7 @@ def prop_method_box():
     return cb
 
 
-CLUSTER_METHODS = ['Neural GUI: K-means on peak-to-peak + energy', 'Notebook: K-means / GMM / HDBSCAN']
+CLUSTER_METHODS = ['K-means on peak-to-peak and energy', 'K-means, Gaussian mixture or HDBSCAN']
 
 
 def cluster_method_box():
@@ -798,7 +801,7 @@ class ProcessingWindow(QtWidgets.QMainWindow):
     def __init__(self, main):
         super().__init__(main)
         self.setWindowFlag(QtCore.Qt.Window)
-        self.setWindowTitle('Data Processing (Neural GUI pipeline, online)')
+        self.setWindowTitle('Data Processing — online')
         self.resize(1360, 900)
         self.main = main
         self.pipe = None
@@ -989,10 +992,57 @@ class ProcessingWindow(QtWidgets.QMainWindow):
         self.d_capd = _spin(0.1, 50, 1.0, 0.1, 1, ' ms')
         self.d_art = _spin(0, 100000, 300, 50, 0, ' µV')
         self.d_art.setToolTip('Notebook detector: samples beyond this are ignored (artefacts); 0 = no limit')
+        self.d_pcd = _spin(0.3, 0.99, 0.48, 0.01, 2)
+        self.d_pcd.setToolTip('Propagation coherence: 1 = identical waveform on every electrode with the travel delays, '
+                              '≈ 1/N for noise. No σ. 0.48 with a 2 ms window and 0.6 m/s gave at most 0.1 false '
+                              'detections/s on the cut nerve of R11 and R53 (semi-synthetic report, online setting; '
+                              '8 electrodes over 4.5 mm, 300–3000 Hz, median reference). The app used 0.6 with a 1 ms '
+                              'window and 1 m/s before. Electrodes must be in map order along the nerve.')
+        self.d_pcdw = _spin(0.25, 5, 2.0, 0.25, 2, ' ms')
+        self.d_pcdw.setToolTip('Length of the window the coherence is measured over. The next detection comes at least '
+                               'one window (and 2 ms) later, so one spike is not counted twice. A new window needs a '
+                               'new threshold.')
+        self.d_pcdv = _spin(0.2, 50, 0.6, 0.1, 1, ' m/s')
+        self.d_pcdv.setToolTip('Slowest travel speed searched (propagation coherence and the map methods; maps: '
+                               'slowness up to 1 / this, rows 0.01 s/m apart); the speed uses the electrode span above')
+        # map methods of the velocity report (mapdet.py); thresholds are robust z of each piece's map
+        ztip = ('Robust z of the map: (value − median) / (1.4826 × MAD) of the same piece. The default gave at most '
+                '0.1 false detections/s on the cut nerve of R11 and R53 (semi-synthetic report, online setting; '
+                '8 electrodes over 4.5 mm, 300–3000 Hz, median reference). Another window needs a new threshold.')
+        self.d_xcw = _spin(1, 100, 10.0, 1, 1, ' ms')
+        self.d_xcw.setToolTip('Cross-correlation window (1 ms steps); every electrode pair is correlated in it')
+        self.d_xct = _spin(1, 500, 6.75, 0.05, 2, ' z')
+        self.d_xct.setToolTip(ztip)
+        self.d_gcw = _spin(1, 100, 20.0, 1, 1, ' ms')
+        self.d_gcw.setToolTip('GCC-PHAT window (1 ms steps, Hann). As the report\'s code, GCC-PHAT first applies its '
+                              'own causal 300–5000 Hz filter to each piece.')
+        self.d_gct = _spin(1, 500, 7.01, 0.05, 2, ' z')
+        self.d_gct.setToolTip(ztip)
+        self.d_gcz = _spin(0, 2, 0.15, 0.05, 2, ' ms')
+        self.d_gcz.setToolTip('Lags shorter than this are tapered to 0 (cosine). The report\'s code default, 0.3 ms, '
+                              'would remove every speed above 2 m/s between neighbouring electrodes of a 4.5 mm cuff.')
+        self.d_bfb = _spin(0.05, 10, 0.5, 0.05, 2, ' ms')
+        self.d_bfb.setToolTip('Beamforming: the delay-and-sum signal is averaged in bins of this length')
+        self.d_bfs = _spin(0, 10, 0.5, 0.05, 2, ' ms')
+        self.d_bfs.setToolTip('Beamforming: Gaussian smoothing (SD) of the energy over time')
+        self.d_bft = _spin(1, 5000, 27.1, 0.1, 1, ' z')
+        self.d_bft.setToolTip(ztip)
+        self.d_msep = _spin(0.5, 50, 4.0, 0.5, 1, ' ms')
+        self.d_msep.setToolTip('Map methods: at most one detection in this time, over all speeds (the velocity '
+                               'report uses 10 ms)')
+        self.d_mpiece = _spin(1, 30, 5.0, 1, 0, ' s')
+        self.d_mpiece.setToolTip('Map methods: the signal is analysed in pieces of this length (plus 0.2 s on each '
+                                 'side); each map is rescaled within its piece. Online, detections appear one piece '
+                                 'later. Each piece is computed in the background.')
         rows = [('Method', self.d_method), ('Threshold', self.d_h), ('Maximum', self.d_max), ('Min distance', self.d_dist),
                 ('Min width', self.d_width), ('Prominence', self.d_prom), ('Polarity', self.d_pol),
                 ('σ', self.d_sig), ('σ over last', self.d_sigs), ('Waveform window', self.d_wf),
-                ('CAP threshold', self.d_cap), ('CAP min distance', self.d_capd), ('Artefact limit', self.d_art)]
+                ('CAP threshold', self.d_cap), ('CAP min distance', self.d_capd), ('Artefact limit', self.d_art),
+                ('Coherence threshold', self.d_pcd), ('Coherence window', self.d_pcdw), ('Slowest speed', self.d_pcdv),
+                ('Correlation window', self.d_xcw), ('Map threshold', self.d_xct),
+                ('GCC-PHAT window', self.d_gcw), ('Map threshold', self.d_gct), ('Zero-lag taper', self.d_gcz),
+                ('Beam bin', self.d_bfb), ('Beam smoothing', self.d_bfs), ('Map threshold', self.d_bft),
+                ('Min time between', self.d_msep), ('Piece length', self.d_mpiece)]
         self.d_rows = []
         for i, (lab, w) in enumerate(rows):
             lb = QtWidgets.QLabel(lab)
@@ -1053,8 +1103,8 @@ class ProcessingWindow(QtWidgets.QMainWindow):
         self.cb_tab.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
         names = [self.tabs.tabText(i) for i in range(self.tabs.count())]
         # Neural GUI page + notebook page of the same analysis share one entry; their Method box picks the page
-        self.groups = [[names.index('Clustering'), names.index('Clustering (notebook)')],
-                       [names.index('Propagation'), names.index('Propagation (notebook)')]]
+        self.groups = [[names.index('Clustering'), names.index('Clustering: K-means, GMM or HDBSCAN')],
+                       [names.index('Propagation'), names.index('Propagation: peak vs zero lag')]]
         for i, nm in enumerate(names):
             if i not in [g[1] for g in self.groups]:
                 self.cb_tab.addItem(nm, i)
@@ -1123,7 +1173,9 @@ class ProcessingWindow(QtWidgets.QMainWindow):
             w.currentIndexChanged.connect(self.changed)
         for w in (self.f_lo, self.f_hi, self.c2c, self.d_h, self.d_max, self.d_dist, self.d_width, self.d_prom,
                   self.d_sigs, self.d_wf, self.a_db, self.a_minlo, self.a_minbw, self.a_q, self.n_q, self.ref_el,
-                  self.d_cap, self.d_capd, self.d_art, self.hist):
+                  self.d_cap, self.d_capd, self.d_art, self.hist, self.d_pcd, self.d_pcdw, self.d_pcdv,
+                  self.d_xcw, self.d_xct, self.d_gcw, self.d_gct, self.d_gcz, self.d_bfb, self.d_bfs, self.d_bft,
+                  self.d_msep, self.d_mpiece):
             w.valueChanged.connect(self.changed)
         self.mode.currentIndexChanged.connect(self.set_mode)
         self.chlist.itemChanged.connect(self.changed)
@@ -1140,10 +1192,24 @@ class ProcessingWindow(QtWidgets.QMainWindow):
         self.b_stop.setVisible(self.long)
         self.long_lbl.setVisible(self.long)
         cap = self.d_method.currentText() == P.DETECTORS[1]
+        pcd = self.d_method.currentText() == P.DETECTORS[2]
         gui_only = (self.d_h, self.d_max, self.d_dist, self.d_width, self.d_prom)
         cap_only = (self.d_cap, self.d_capd, self.d_art)
+        pcd_only = (self.d_pcd, self.d_pcdw, self.d_pcdv)
+        mmeth = P.MAP_DETECTORS.get(self.d_method.currentText())
+        map_rows = {'xcorr': (self.d_xcw, self.d_xct), 'gcc': (self.d_gcw, self.d_gct, self.d_gcz),
+                    'beam': (self.d_bfb, self.d_bfs, self.d_bft)}
+        map_all = sum(map_rows.values(), (self.d_msep, self.d_mpiece))
         for lb, w in self.d_rows:           # Method decides which detector settings exist; σ over last is online only
             show = cap if w in cap_only else (not cap) if w in gui_only else (self.live or self.long) if w is self.d_sigs else True
+            if pcd:                         # the propagation detector has no σ, polarity or amplitude threshold
+                show = w in pcd_only or w in (self.d_method, self.d_wf)
+            elif mmeth:                     # map methods: their own rows, the slowest speed and the waveform window
+                show = w in map_rows[mmeth] or w in (self.d_method, self.d_wf, self.d_pcdv, self.d_msep, self.d_mpiece)
+            elif w in pcd_only:
+                show = False
+            if w in map_all and not mmeth:
+                show = False
             lb.setVisible(show)
             w.setVisible(show)
 
@@ -1214,7 +1280,12 @@ class ProcessingWindow(QtWidgets.QMainWindow):
                      width_ms=self.d_width.value(), prominence_std=self.d_prom.value(),
                      polarity=self.d_pol.currentText(), sigma=self.d_sig.currentText(), sigma_s=self.d_sigs.value(),
                      waveform_ms=self.d_wf.value(), method=self.d_method.currentText(), cap_low=self.d_cap.value(),
-                     cap_dist_ms=self.d_capd.value(), artifact_uv=self.d_art.value())
+                     cap_dist_ms=self.d_capd.value(), artifact_uv=self.d_art.value(),
+                     pcd_theta=self.d_pcd.value(), pcd_win_ms=self.d_pcdw.value(), pcd_vmin=self.d_pcdv.value(),
+                     xc_win_ms=self.d_xcw.value(), xc_thr=self.d_xct.value(), gc_win_ms=self.d_gcw.value(),
+                     gc_thr=self.d_gct.value(), gc_zl_ms=self.d_gcz.value(), bf_bin_ms=self.d_bfb.value(),
+                     bf_smooth_ms=self.d_bfs.value(), bf_thr=self.d_bft.value(), map_sep_ms=self.d_msep.value(),
+                     map_piece_s=self.d_mpiece.value())
         p.selected = {self.chlist.item(i).data(QtCore.Qt.UserRole) for i in range(self.chlist.count())
                       if self.chlist.item(i).checkState() == QtCore.Qt.Checked}
         if self.live:
@@ -1317,8 +1388,8 @@ class ProcessingWindow(QtWidgets.QMainWindow):
             if self.rf is not None:
                 self.o_dur.setValue(self.rf.duration - self.o_start.value())
         self._mark_whole()
-        self.setWindowTitle('Data Processing (Neural GUI pipeline + lab notebook methods, '
-                            + ('online)' if self.live else 'long recording)' if self.long else 'offline)'))
+        self.setWindowTitle('Data Processing — '
+                            + ('online' if self.live else 'long recording' if self.long else 'offline'))
         self._update_visibility()
         if self.live:
             self.pipe = None
@@ -1375,7 +1446,7 @@ class ProcessingWindow(QtWidgets.QMainWindow):
             x = rf.read(start, dur)
             if not len(x):
                 return
-            p.run_offline(x, start=int(start * rf.fs))
+            p.run_offline(x, start=int(start * rf.fs), background=True)   # heavy detectors finish in the background
             self.win_s = len(x) / rf.fs
             self.slider.blockSignals(True)
             self.slider.setValue(1000)
@@ -1383,6 +1454,7 @@ class ProcessingWindow(QtWidgets.QMainWindow):
             self.moved()
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
+        self._map_drain()
 
     # tabs whose plot depends on the analysis channel: with "all channels" they get one page per channel
     PER_CHANNEL = ('processed_signal', 'spectrogram', 'spike_detection', 'spike_clustering', 'isi_heatmap', 'firing_rate',
@@ -1390,9 +1462,9 @@ class ProcessingWindow(QtWidgets.QMainWindow):
 
     # tab title -> what it analyses in Long recording mode
     SCOPE_WHOLE_MINUTES = ('Neural Check',)
-    SCOPE_ALL_SPIKES = ('ISI Heatmap', 'Spike Raster', 'Spatial Correlation', 'Propagation', 'Propagation (notebook)',
+    SCOPE_ALL_SPIKES = ('ISI Heatmap', 'Spike Raster', 'Spatial Correlation', 'Propagation', 'Propagation: peak vs zero lag',
                         'Firing Rate')
-    SCOPE_WAVES = ('Clustering', 'Clustering (notebook)', 'Spike Detection')
+    SCOPE_WAVES = ('Clustering', 'Clustering: K-means, GMM or HDBSCAN', 'Spike Detection')
     SCOPE_SIGNAL = ('Signal', 'Spectrogram', 'Multichannel Events', 'Cross-correlation')
 
     def _scope(self):
@@ -1504,6 +1576,8 @@ class ProcessingWindow(QtWidgets.QMainWindow):
             if self.long and self.pipe is not None:
                 self.s_end = self.pipe.now          # the playhead covers what was streamed
                 self._long_play_ready()
+                self.pipe.flush_detector()          # map methods: what was streamed, up to the stop
+                self._map_drain()
 
     def _stream_step(self):
         p, rf = self.pipe, self.rf
@@ -1511,6 +1585,10 @@ class ProcessingWindow(QtWidgets.QMainWindow):
             self.stream_timer.stop()
             return
         fs = self.fs
+        if p.map_backlog() >= MAP_BACKLOG:   # map pieces still being computed: wait a little instead of reading on
+            p.poll_detector(timeout=0.05)
+            self._long_status()
+            return
         n = min(int(STREAM_CHUNK_S * fs), self.s_end - self.s_pos)
         if n > 0:
             p.process(rf.read_samples(self.s_pos, self.s_pos + n), self.s_pos)
@@ -1522,7 +1600,33 @@ class ProcessingWindow(QtWidgets.QMainWindow):
         if done:
             self.stream_timer.stop()
             self._long_play_ready()
+            p.flush_detector()               # map methods: the last, shorter piece
+            self._map_drain()
             self.refresh(force_heavy=True)
+
+    def _map_drain(self):
+        """After the stream ends, or after Offline Run: collect the map pieces (or the propagation coherence run) still
+        being computed in the background, then refresh once more. The window stays usable meanwhile."""
+        p = self.pipe
+        if p is None or not p.map_backlog():
+            return
+        if not self.long:
+            self.statusBar().showMessage(f'Detecting in the background: {p.detector_progress()}')
+        if p.poll_detector(timeout=0.02):
+            QtCore.QTimer.singleShot(200, self._map_drain)
+        else:
+            if not self.long:
+                self.statusBar().showMessage('Detection finished', 3000)
+            self.refresh(force_heavy=True)
+        self._long_status()
+
+    def _map_summary(self, d, p):
+        m = P.MAP_DETECTORS[d['method']]
+        s = ({'xcorr': f'window {d["xc_win_ms"]:g} ms, threshold {d["xc_thr"]:g} z',
+              'gcc': f'window {d["gc_win_ms"]:g} ms, zero-lag taper {d["gc_zl_ms"]:g} ms, threshold {d["gc_thr"]:g} z',
+              'beam': f'bins {d["bf_bin_ms"]:g} ms, smoothing {d["bf_smooth_ms"]:g} ms, threshold {d["bf_thr"]:g} z'}[m])
+        return (f'{s} (robust z per {d["map_piece_s"]:g} s piece), at most one per {d["map_sep_ms"]:g} ms, slowest '
+                f'speed {d["pcd_vmin"]:g} m/s, span {p.c2c_mm:g} mm, {len(p.map_events)} propagating events')
 
     def _nc_minutes(self, final=False):
         """Hand every finished Neural Check minute to the side thread; collect the finished ones in order.
@@ -1565,8 +1669,13 @@ class ProcessingWindow(QtWidgets.QMainWindow):
         total = (self.s_end - p.t0) / self.fs
         speed = self.win_s / max(time.time() - acc['t_start'], 1e-6)
         busy = ' (more being analysed)' if acc['futures'] else ''
-        self.long_lbl.setText(f'{self.win_s:.0f} of {total:.0f} s streamed ({speed:.0f}× real time) · '
-                              f'Neural Check: {len(acc["minute"])} minutes{busy}')
+        mp = ''
+        if p.mapdet is not None:
+            mp = f' · map pieces being computed: {p.map_backlog()}' if p.map_backlog() else ''
+            if p.mapdet.error:
+                mp += f' · map error: {p.mapdet.error}'
+        self.long_lbl.setText(f'{self.win_s:.0f} of {total:.0f} s streamed ({speed:.1f}× real time) · '
+                              f'Neural Check: {len(acc["minute"])} minutes{busy}{mp}')
 
     def long_nc_result(self, bipolar):
         """What the Neural Check tab shows in Long recording mode: the minutes analysed so far."""
@@ -1603,8 +1712,8 @@ class ProcessingWindow(QtWidgets.QMainWindow):
             path += '.pdf'
         box = QtWidgets.QMessageBox(self)
         box.setWindowTitle('Export all plots')
-        box.setText(f'Per-channel tabs (Signal, Spike Detection, Clustering, ISI Heatmap, Firing Rate, Clustering '
-                    f'(notebook)): the current channel only, or one page for each of the {p.nout} channels?')
+        box.setText(f'Per-channel tabs (Signal, Spike Detection, both Clustering pages, ISI Heatmap, Firing Rate): '
+                    f'the current channel only, or one page for each of the {p.nout} channels?')
         b_one = box.addButton('Current channel', QtWidgets.QMessageBox.AcceptRole)
         b_all = box.addButton('All channels', QtWidgets.QMessageBox.AcceptRole)
         box.addButton(QtWidgets.QMessageBox.Cancel)
@@ -1703,8 +1812,13 @@ class ProcessingWindow(QtWidgets.QMainWindow):
                  f'Detection: {d["method"]}; ' + (
                      f'CAP threshold {d["cap_low"]:g} σ, min distance {d["cap_dist_ms"]:g} ms, artefact limit '
                      f'{d["artifact_uv"]:g} µV' if d['method'] == P.DETECTORS[1] else
+                     f'coherence threshold {d["pcd_theta"]:g}, window {d["pcd_win_ms"]:g} ms, slowest speed '
+                     f'{d["pcd_vmin"]:g} m/s, span {p.c2c_mm:g} mm, {len(p.pcd_events)} propagating events'
+                     if d['method'] == P.DETECTORS[2] else self._map_summary(d, p)
+                     if d['method'] in P.MAP_DETECTORS else
                      f'threshold {d["height_std"]:g} σ (max {d["max_std"]:g}), min distance {d["min_distance_ms"]:g} ms')
-                 + f', polarity {d["polarity"]}, σ {d["sigma"]}',
+                 + ('' if d['method'] == P.DETECTORS[2] or d['method'] in P.MAP_DETECTORS
+                    else f', polarity {d["polarity"]}, σ {d["sigma"]}'),
                  f'Exported {time.strftime("%Y-%m-%d %H:%M:%S")} by Nuemec Acquisition, one page per tab.', '',
                  'Spikes per channel (count, rate):']
         y = page.top() + 80

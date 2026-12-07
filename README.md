@@ -74,8 +74,36 @@ The **Data Processing…** button opens a separate window. It runs the lab's Neu
 2. **Referencing**: none, mean, median, Laplacian, bipolar, tripolar, the notebook's weighted Laplacian (inverse
    electrode distance) and a single reference electrode, in electrode-map order. Load a map with *Electrode map…*
    (a CSV like the Neural GUI's `map_linear.csv`) and choose channels. The electrode span sets the distances.
-3. **Spike detection**: the Neural GUI's `find_peaks` (threshold and maximum in σ, prominence, width, distance) or
-   the notebook's CAP detector (z-score above 0.5 σ, 1 ms apart, samples beyond 300 µV ignored).
+3. **Spike detection** (v0.9.18: names without the source in brackets): **Threshold detector**, the Neural GUI's
+   `find_peaks` (threshold and maximum in σ, prominence, width, distance), or **Compound action potential
+   detector**, the notebook's CAP detector (z-score above 0.5 σ, 1 ms apart, samples beyond 300 µV ignored); on
+   large buffers (Offline, long files) both search the channels in worker processes, with the same spikes; or one of four
+   multi-electrode methods that look for activity travelling along the cuff (electrodes in map order, equally
+   spaced over the electrode span; each detection becomes one spike per electrode, so every tab works):
+   - **Propagation coherence** (`pcd.py`; no σ needed): semblance of the delay-and-sum for every travel time; threshold
+     0.48, 2 ms window, slowest speed 0.6 m/s by default (the online setting of the semi-synthetic report; before
+     v0.9.14: 0.6, 1 ms, 1 m/s). The next detection comes at least one window and 2 ms later.
+   - **Cross-correlation map, GCC-PHAT map and Beamforming map** (the velocity report's methods; `mapdet.py`, v0.9.14; GCC-PHAT switched to the corrected file in v0.9.15): the time × slowness
+     maps of the lab's velocity and directionality report (same arithmetic as its code; maps equal to 1e-12 and the
+     same detections on a semi-synthetic test), rescaled to a robust z in pieces of 5 s and read with the report's
+     peak finder. Settings: window (cross-correlation 10 ms, GCC-PHAT 20 ms) or bins and smoothing (beamforming
+     0.5 / 0.5 ms), threshold in z (6.75, 7.01, 27.1: the report's online setting; GCC-PHAT as the report's corrected file
+     gcc_phat_corrected.py, 300-5000 Hz kept after the phase transform), GCC-PHAT zero-lag taper
+     (0.15 ms), at most one detection per 4 ms, piece length (5 s), slowest speed (shared with propagation coherence).
+     Each piece is computed in the background once the 0.2 s after it have arrived, so online the detections come
+     one piece later (v0.9.16: in 4-6 worker processes, one piece each, instead of threads in the app's process;
+     changing a setting or quitting stops them at once; GCC-PHAT maps block by block, so 32 electrodes no longer
+     need ~2 GB per piece; same maps and detections as v0.9.15. v0.9.17: each piece is also split into one part per
+     worker process (beamforming by slowness rows, GCC-PHAT by windows, cross-correlation by electrode pairs), so one
+     piece uses all the workers; GCC-PHAT and beamforming maps bit for bit the same, cross-correlation to 2e-15 of the
+     map, same detections; propagation coherence is computed in the worker processes too (workers.py), with the same
+     events. v0.9.18: cross-correlation computes each window with the FFT, split by windows like GCC-PHAT, 1e-13 of
+     the map from v0.9.15 and the same detections; 32 electrodes 2.4× real time instead of 0.3×); online, offline and Long recording give the same spikes. Offline, Run returns at once and the
+     detection (also propagation coherence) finishes in the background; the status bar shows the progress. In Long
+     recording mode the file is read only as fast as the pieces are computed (cross-correlation about 6×,
+     GCC-PHAT 17×, beamforming 20× real time on 8 channels; memory stays constant).
+   The default thresholds were set for 8 electrodes over 4.5 mm, 300–3000 Hz and the median reference; another
+   window, electrode count or front end needs its own threshold.
 
 Tabs (Neural GUI pipeline, as before): Signal, **Spectrogram** (time-frequency view of the processed signal of the
 analysis channel with the PSD of the same window; window, maximum frequency and segment length are set on the tab),
@@ -116,6 +144,9 @@ them with a separate environment, not the app's):
 - `tests/compare_with_notebook.py` runs the notebook's own functions (taken from the .ipynb) and, with
   `--gui <folder with Neurogram.py>`, the Neural GUI backend against the ports on the same data and writes
   `tests/report_*.md` (`tests/report_to_pdf.py` makes a PDF).
+- Multi-electrode detectors (app environment): `tests/test_pcd.py REC [start] [dur]` and `tests/test_mapdet.py REC
+  [start] [dur] [long_s]` check that online (random chunks) and Long recording give the same spikes as Offline, that
+  the older detectors are unchanged, and that every tab and the PDF work with each method.
 - Plots on a real recording: `tests/run_notebook_plots.py REC.rhs OUT` executes the notebook's plotting cells on it,
   `tests/render_app_tabs.py REC.rhs OUT2` renders the app's tabs (offline), `tests/compare_real_numbers.py` compares
   the numbers behind them and `tests/build_side_by_side.py` puts the figures side by side in a PDF.

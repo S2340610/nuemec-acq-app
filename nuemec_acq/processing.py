@@ -29,24 +29,70 @@ Analysis: ISI histogram, ISI distribution over time, K-means clustering on (peak
 """
 import collections
 import itertools
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import shared_memory
 
 import numpy as np
 from scipy import fft as sfft
 from scipy import signal
 from scipy.cluster.vq import kmeans2
 
+from . import mapdet as MD
 from . import methods as M
+from . import workers as WK
+from .pcd import PCD
 
 FILTERS = ['No filter', 'Low-pass', 'High-pass', 'Band-pass (Butterworth)', 'Automatic (from PSD)',
            'Notch (mains)', 'Smoothing FIR (binomial)']
 REFERENCES = ['No Referencing', 'Mean', 'Median', 'Laplacian', 'Bipolar', 'Tripolar', 'Weighted Laplacian',
               'Single channel']
-DETECTORS = ['Neural GUI (find_peaks)', 'Notebook CAP (z-score)']
-POLARITIES = ['Positive (Neural GUI)', 'Negative', 'Both']
-SIGMAS = ['Std dev (Neural GUI)', 'Robust: median|x|/0.6745']
+# v0.9.18: display names without the source in brackets. 0 = the Neural GUI's find_peaks detector, 1 = the lab
+# notebook's detect_CAPs (z-score), 2 = propagation coherence, 3-5 = the velocity report's map methods.
+DETECTORS = ['Threshold detector', 'Compound action potential detector', 'Propagation coherence',
+             'Cross-correlation map', 'GCC-PHAT map', 'Beamforming map']
+MAP_DETECTORS = {DETECTORS[3]: 'xcorr', DETECTORS[4]: 'gcc', DETECTORS[5]: 'beam'}   # see mapdet.py
+POLARITIES = ['Positive', 'Negative', 'Both']          # Positive: the Neural GUI's
+SIGMAS = ['Standard deviation', 'Robust: median|x|/0.6745']   # Standard deviation: the Neural GUI's
 RING_S = 10          # seconds of raw signal kept for display, sigma and the automatic filter
 HIST_S = 30          # seconds of filtered / referenced signal kept for the notebook analyses (Pipeline.hist_s)
 WAVES_KEPT = 3000    # waveforms kept per channel (for averages and clustering)
+_BG = ThreadPoolExecutor(max_workers=1)   # Offline propagation coherence in the background (the window stays usable)
+# v0.9.18: the threshold and CAP detectors search the channels in worker processes when the buffer is large
+# (Offline, long files); small buffers (online chunks of ~0.1 s) are searched here, which is faster than sending them.
+PEAK_POOL_MIN = 4_000_000   # samples x channels
+_PEAK_POOL = None
+
+
+def _peak_pool():
+    global _PEAK_POOL
+    if _PEAK_POOL is None or _PEAK_POOL.closed:
+        _PEAK_POOL = WK.Pool()
+    return _PEAK_POOL
+
+
+def channel_peaks(v, cap, pol, s, m0, cap_low, cap_dist, artifact_uv, height_std, max_std, prominence_std, dist,
+                  width):
+    """Peak indices of one channel v (the search of Pipeline._detect, unchanged): cap = the notebook's z-score
+    CAP detector, else the Neural GUI's find_peaks. pol: index into POLARITIES."""
+    sig = v if pol == 0 else -v if pol == 1 else np.abs(v)
+    if cap:
+        # notebook detect_CAPs: samples beyond artifact_uv are masked (z = 0, i.e. the mean), then
+        # z = (x - mean) / SD and peaks above cap_low (positive polarity; the notebook has no other)
+        if artifact_uv:
+            sig = np.where(np.abs(v) > artifact_uv, m0, sig)
+        return signal.find_peaks(sig, height=m0 + cap_low * s, distance=cap_dist)[0]
+    return signal.find_peaks(sig, height=(height_std * s, max_std * s), prominence=prominence_std * s,
+                             distance=dist, width=width)[0]
+
+
+def _peaks_job(name, shape, dtype, jobs):
+    """Worker: the channels of `jobs` [(k, kwargs)] of the buffer in shared memory -> [(k, indices)]."""
+    shm = shared_memory.SharedMemory(name=name, track=False)
+    try:
+        buf = np.ndarray(shape, dtype=dtype, buffer=shm.buf)
+        return [(k, channel_peaks(buf[:, k], **kw)) for k, kw in jobs]
+    finally:
+        shm.close()
 
 
 def read_map(path):
@@ -151,7 +197,12 @@ class Pipeline:
         self.ref = REFERENCES[0]
         self.det = dict(height_std=4.0, max_std=10.0, min_distance_ms=1.5, width_ms=0.5, prominence_std=1.0,
                         polarity=POLARITIES[0], sigma=SIGMAS[0], sigma_s=5.0, waveform_ms=2.0,
-                        method=DETECTORS[0], cap_low=0.5, cap_dist_ms=1.0, artifact_uv=300.0)
+                        method=DETECTORS[0], cap_low=0.5, cap_dist_ms=1.0, artifact_uv=300.0,
+                        # propagation coherence and the map methods: the online settings of the semi-synthetic
+                        # report (8 electrodes over 4.5 mm, 300-3000 Hz, median reference, 0.1 false detections/s)
+                        pcd_theta=0.48, pcd_win_ms=2.0, pcd_vmin=0.6,
+                        xc_win_ms=10.0, xc_thr=6.75, gc_win_ms=20.0, gc_thr=7.01, gc_zl_ms=0.15,
+                        bf_bin_ms=0.5, bf_smooth_ms=0.5, bf_thr=27.1, map_sep_ms=4.0, map_piece_s=5.0)
         self.c2c_mm = 4.5                       # first-to-last electrode span (Neural GUI default)
         self.raw = Ring(RING_S * fs, nch)       # unfiltered µV, all channels
         self.now = 0
@@ -238,6 +289,27 @@ class Pipeline:
         self.waves = [collections.deque(maxlen=WAVES_KEPT) for _ in range(n)]
         self.wave_t = [collections.deque(maxlen=WAVES_KEPT) for _ in range(n)]
         self.last = np.full(n, -10 ** 12)
+        if getattr(self, 'pcd', None) is not None:
+            self.pcd.close()                   # v0.9.17: its worker processes stop at once (jobs of the old settings dropped)
+        self.pcd = None                        # propagation-coherence detector (DETECTORS[2]): needs >= 3 electrodes in map order
+        if d.get('method') == DETECTORS[2] and self.nout >= 3:
+            win = d.get('pcd_win_ms', 1.0)     # wait at least one window (and 2 ms) between detections: no double count
+            self.pcd = PCD(self.nout, fs, span_mm=self.c2c_mm, v_min=d.get('pcd_vmin', 1.0),
+                           win_ms=win, theta=d.get('pcd_theta', 0.6), dead_ms=max(2.0, win))
+        self.pcd_start, self.pcd_pending, self.pcd_events = self.now, [], []
+        if getattr(self, 'pcd_job', None) is not None:
+            self.pcd_job.cancel()              # a background run of the old settings: its result is dropped
+        self.pcd_job, self.pcd_len = None, 0
+        if getattr(self, 'mapdet', None) is not None:
+            self.mapdet.close()                # pieces still being computed are dropped
+        self.mapdet = None                     # cross-correlation / GCC-PHAT / beamforming map (mapdet.py)
+        if d.get('method') in MAP_DETECTORS and self.nout >= 3:
+            prm = dict(v_min=d['pcd_vmin'], xc_win_ms=d['xc_win_ms'], xc_thr=d['xc_thr'], gc_win_ms=d['gc_win_ms'],
+                       gc_thr=d['gc_thr'], gc_zl_ms=d['gc_zl_ms'], bf_bin_ms=d['bf_bin_ms'],
+                       bf_smooth_ms=d['bf_smooth_ms'], bf_thr=d['bf_thr'], sep_ms=d['map_sep_ms'],
+                       piece_s=d['map_piece_s'])
+            self.mapdet = MD.MapDetector(MAP_DETECTORS[d['method']], self.nout, fs, self.c2c_mm, prm, self.half)
+        self.map_start, self.map_events = self.now, []
         self.version = getattr(self, 'version', 0) + 1  # analyses cache on this
 
     def learn_auto(self, seconds=RING_S):
@@ -268,6 +340,14 @@ class Pipeline:
         self.fring.write(y.astype(np.float32))
         y = self.reference(y)
         self.out.write(y.astype(np.float32))
+        if self.mapdet is not None:            # map methods: no sigma either (robust z of each 5 s piece)
+            self._update_sigma()
+            self._map_step(y)
+            return
+        if self.pcd is not None:               # no sigma needed; sigma is still updated for the displays
+            self._update_sigma()
+            self._pcd_step(y)
+            return
         self.buf = np.concatenate([self.buf, y.astype(np.float32)])
         if not len(self.buf) or self.buf_start + len(self.buf) != self.now:  # first chunk after a reset
             self.buf = y.astype(np.float32)
@@ -320,24 +400,20 @@ class Pipeline:
             pol = d['polarity']
             offs = np.arange(-self.half, self.half + 1)
             gap = max(1, int(d['cap_dist_ms'] / 1000 * self.fs)) if d['method'] == DETECTORS[1] else self.dist
-            for k in range(self.nout):
-                s = self.sigma[k]
-                if not s > 0:
-                    continue
+            cap = d['method'] == DETECTORS[1]
+            ks = [k for k in range(self.nout) if self.sigma[k] > 0]
+            kw = {k: dict(cap=cap, pol=POLARITIES.index(pol), s=self.sigma[k],
+                          m0=self.cmean[k] if pol == POLARITIES[0] else 0.0, cap_low=d['cap_low'],
+                          cap_dist=max(1, int(d['cap_dist_ms'] / 1000 * self.fs)), artifact_uv=d['artifact_uv'],
+                          height_std=d['height_std'], max_std=d['max_std'], prominence_std=d['prominence_std'],
+                          dist=self.dist, width=self.width) for k in ks}
+            if L * len(ks) >= PEAK_POOL_MIN and WK.WORKERS > 1 and len(ks) > 1:
+                found = self._peaks_parallel(ks, kw)
+            else:
+                found = {k: channel_peaks(self.buf[:, k], **kw[k]) for k in ks}
+            for k in ks:
                 v = self.buf[:, k]
-                sig = v if pol == POLARITIES[0] else -v if pol == POLARITIES[1] else np.abs(v)
-                if d['method'] == DETECTORS[1]:
-                    # notebook detect_CAPs: samples beyond artifact_uv are masked (z = 0, i.e. the mean), then
-                    # z = (x - mean) / SD and peaks above cap_low (positive polarity; the notebook has no other)
-                    m0 = self.cmean[k] if pol == POLARITIES[0] else 0.0
-                    if d['artifact_uv']:
-                        sig = np.where(np.abs(v) > d['artifact_uv'], m0, sig)
-                    idx, _ = signal.find_peaks(sig, height=m0 + d['cap_low'] * s,
-                                               distance=max(1, int(d['cap_dist_ms'] / 1000 * self.fs)))
-                else:
-                    idx, _ = signal.find_peaks(sig, height=(d['height_std'] * s, d['max_std'] * s),
-                                               prominence=d['prominence_std'] * s, distance=self.dist,
-                                               width=self.width)
+                idx = found[k]
                 idx = idx[(idx >= m) & (idx < L - m)]
                 ab = self.buf_start + idx
                 while len(ab) and ab[0] - self.last[k] < gap:  # across the previous block's edge
@@ -355,6 +431,24 @@ class Pipeline:
         cut = L - 2 * m
         self.buf = self.buf[cut:]
         self.buf_start += cut
+
+    def _peaks_parallel(self, ks, kw):
+        """channel_peaks of every channel in ks, the channels shared between the worker processes (the buffer is
+        put in shared memory once, not copied to each process). Same indices as searching them here."""
+        buf = np.ascontiguousarray(self.buf)
+        shm = shared_memory.SharedMemory(create=True, size=max(1, buf.nbytes))
+        try:
+            np.ndarray(buf.shape, dtype=buf.dtype, buffer=shm.buf)[:] = buf
+            pool = _peak_pool()
+            futs = [pool.submit(_peaks_job, shm.name, buf.shape, buf.dtype.str, [(k, kw[k]) for k in ks[a:b]])
+                    for a, b in WK.split(len(ks), pool.workers)]
+            found = {}
+            for f in futs:
+                found.update(dict(f.result()))
+            return found
+        finally:
+            shm.close()
+            shm.unlink()
 
     # ---------- recording (offline) ----------
     @property
@@ -380,7 +474,7 @@ class Pipeline:
         """Number of spikes of channel k before the absolute sample `end` (spike times are in order)."""
         return int(np.searchsorted(self.times(k), end))
 
-    def run_offline(self, x, start=0, progress=None):
+    def run_offline(self, x, start=0, progress=None, background=False):
         """Process a whole recording window at once (the Neural GUI works this way). x: (n, nch) µV.
         Filtering is causal (sosfilt, started from the settled state of the first sample), as online;
         the threshold sigma is that of the whole window; spikes are found in one pass; the automatic filter
@@ -421,6 +515,17 @@ class Pipeline:
         self.buf = y.astype(np.float32)
         self.buf_start = start
         self._sigma_at = 10 ** 15          # keep the whole-window sigma
+        # background: return at once; the window calls poll_detector() until map_backlog() is 0 (same result)
+        if self.mapdet is not None:        # the same pieces as streaming from `start`, the last one shorter
+            self._map_step(y, final=True, wait=not background)
+            return
+        if self.pcd is not None:           # same detector state as streaming from `start`: identical events
+            if background:
+                self.pcd_start, self.pcd_len = self.now - len(y), len(y)
+                self.pcd_job = _BG.submit(self.pcd.process, y)
+            else:
+                self._pcd_step(y, wait=True)
+            return
         self._detect()
 
     def load_segment(self, x, end):
@@ -478,7 +583,149 @@ class Pipeline:
             w = w - w[:, :self.half].mean(1, keepdims=True)
         return w, sel.astype(np.int64)
 
+    def _pcd_step(self, y, events=None, wait=False):
+        """Feed referenced samples to the propagation-coherence detector; every complete event becomes one spike
+        per electrode, at that electrode's arrival time (refined to its largest |value| within the window), so the
+        existing tabs (raster, waveforms, ISI, propagation, ...) work unchanged. v0.9.17: the coherence is computed
+        in worker processes, so online the events of a chunk arrive at a later call (poll_detector() collects
+        them too); wait: until all are back (Offline in the foreground)."""
+        p = self.pcd
+        if events is None:                     # (events given: Offline computed them in the background)
+            if p.fed == 0:                     # absolute sample of the detector's first sample
+                self.pcd_start = self.now - len(y)
+            if y is not None:
+                p.submit(y)
+            events = p.collect(wait=wait)
+        for n_best, T, c, c0, h in events:
+            a0 = self.pcd_start + p.first_arrival(n_best)
+            self.pcd_events.append((a0, T, c, p.velocity(T)))
+            self.pcd_pending.append((a0, h))
+        half, keep = self.half, []
+        for a0, h in self.pcd_pending:
+            ts = a0 + p.delay[h]
+            if ts.max() + p.W + half >= self.now:
+                keep.append((a0, h))           # wait for the rest of the waveform
+                continue
+            if ts.min() - p.W - half < self.now - self.out.count:
+                continue                       # no longer in the history (cannot happen at normal settings)
+            for k in range(self.nout):
+                t0 = int(ts[k]) - p.W // 2
+                t = t0 + int(np.argmax(np.abs(self._out_at(t0, p.W + 1, k))))
+                w = self._out_at(t - half, 2 * half + 1, k)
+                amp = float(w[half])
+                if half > 0:
+                    w = w - w[:half].mean()
+                j = int(np.searchsorted(self.times(k), t, 'right'))   # events can end slightly out of order
+                self.t_list[k].insert(j, t)
+                self.amp_list[k].insert(j, amp)
+                self._tcache[k] = None
+                wt, ws = self.wave_t[k], self.waves[k]
+                jw = len(wt) - int(np.count_nonzero(np.asarray(wt) > t))
+                if jw == len(wt):
+                    ws.append(w); wt.append(t)
+                else:                          # rare: keep the waveform list in time order
+                    if len(wt) == wt.maxlen:
+                        ws.popleft(); wt.popleft(); jw -= 1
+                    if jw >= 0:
+                        ws.insert(jw, w); wt.insert(jw, t)
+        self.pcd_pending = keep
+
+    def _out_at(self, t, m, k):
+        """m referenced samples of output channel k starting at absolute sample t (must be in the ring)."""
+        back = self.now - (t + np.arange(m))
+        return self.out.a[(self.out.i - back) % len(self.out.a), k].astype(float)
+
+    def _map_step(self, y, final=False, wait=None):
+        """Feed referenced samples to the map detector. Online, finished pieces are collected without waiting (they
+        arrive one piece later); offline (final) the last piece is computed too and all are waited for (unless
+        wait=False: then poll_detector() collects them)."""
+        d = self.mapdet
+        if d.seen == 0 and len(y):             # absolute sample of the detector's first sample
+            self.map_start = self.now - len(y)
+        d.feed(y)
+        if final:
+            d.flush()
+        self._map_collect(d.collect(wait=final if wait is None else wait))
+
+    def _map_collect(self, events):
+        """Each detection: one spike per electrode (time, amplitude, waveform cut in the worker), as _pcd_step."""
+        a = self.map_start
+        for t1, s, z, spk, tm in events:
+            self.map_events.append((a + t1, s, z, (1.0 / s) if s else np.inf))
+            for k, t, amp, w in spk:
+                self._insert_spike(k, a + t, amp, w)
+
+    def flush_detector(self):
+        """End of a stream (Long recording finished or stopped): the map detector also computes the last, shorter
+        piece. Call poll_detector() until map_backlog() is 0 to collect it."""
+        if self.mapdet is not None:
+            self.mapdet.flush()
+            self.poll_detector()
+
+    def poll_detector(self, timeout=None):
+        """Collect finished map pieces (waiting up to `timeout` s for the oldest one), or the background propagation
+        coherence run. Returns the work left (pieces, or 1 while propagation coherence runs)."""
+        if self.pcd_job is not None:
+            if self.pcd_job.done():
+                job, self.pcd_job = self.pcd_job, None
+                self._pcd_step(None, events=job.result())
+            return 1 if self.pcd_job is not None else 0
+        if self.pcd is not None:               # v0.9.17: online / Long recording, coherence still in the workers
+            if self.pcd.backlog():
+                self._pcd_step(None, events=self.pcd.collect(timeout=timeout))
+            return self.pcd.backlog()
+        if self.mapdet is None:
+            return 0
+        self._map_collect(self.mapdet.collect(timeout=timeout))
+        return self.mapdet.backlog()
+
+    def map_backlog(self):
+        if self.pcd_job is not None:
+            return 1
+        if self.pcd is not None:
+            return self.pcd.backlog()
+        return self.mapdet.backlog() if self.mapdet is not None else 0
+
+    def detector_progress(self):
+        """Text for the window while Offline detection runs in the background."""
+        if self.pcd_job is not None:
+            return f'propagation coherence {100 * min(self.pcd.seen, self.pcd_len) / max(self.pcd_len, 1):.0f} %'
+        if self.mapdet is not None and self.mapdet.backlog():
+            d = self.mapdet
+            total = -(-d.seen // d.piece)
+            return f'map pieces {total - d.backlog()} of {total}'
+        return ''
+
+    def _insert_spike(self, k, t, amp, w):
+        """Add one spike to channel k in time order (detections from a piece arrive after the previous piece's)."""
+        tl = self.t_list[k]
+        if not tl or t >= tl[-1]:
+            tl.append(t)
+            self.amp_list[k].append(amp)
+        else:
+            j = int(np.searchsorted(self.times(k), t, 'right'))
+            tl.insert(j, t)
+            self.amp_list[k].insert(j, amp)
+        self._tcache[k] = None
+        wt, ws = self.wave_t[k], self.waves[k]
+        if not wt or t >= wt[-1]:
+            ws.append(w)
+            wt.append(t)
+            return
+        jw = len(wt) - int(np.count_nonzero(np.asarray(wt) > t))
+        if len(wt) == wt.maxlen:
+            ws.popleft()
+            wt.popleft()
+            jw -= 1
+        if jw >= 0:
+            ws.insert(jw, w)
+            wt.insert(jw, t)
+
     def threshold(self, k):
+        if self.mapdet is not None:            # no amplitude threshold: hide the threshold lines
+            return np.nan, np.nan
+        if self.pcd is not None:               # no amplitude threshold: hide the threshold lines
+            return np.nan, np.nan
         s = self.sigma[k] if k < len(self.sigma) else np.nan
         return self.det['height_std'] * s, self.det['max_std'] * s
 
