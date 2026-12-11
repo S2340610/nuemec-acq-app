@@ -1,5 +1,6 @@
 """Data sources: the Pico 2 running intan_record firmware over USB, over an FTDI UM232H (USB 2.0 high-speed,
-FIFO build of the firmware), or through the ESP32-C5 Wi-Fi bridge (c5_bridge), or a simulator.
+FIFO build of the firmware), or through the ESP32-C5 Wi-Fi bridge (c5_bridge), or a simulator; or several Pico + UM232H boards at once
+(MultiSource: their channels side by side).
 
 Both run a background thread and hand over chunks of (raw, din) through a queue: raw (n, channels) uint16
 ADC values (µV = 0.195 x (value - 32768)) and din (n,) uint8 digital inputs (bit 0 = TTL in 1,
@@ -24,6 +25,7 @@ from . import codec
 PICO_VID = 0x2E8A
 FTDI_VID, FT232H_PID = 0x0403, 0x6014  # UM232H in 245 FIFO mode, wired to the Pico's GP0-12
 FIFO = 'ftdi:'  # device list entry: 'ftdi:<serial number>'
+MULTI = 'multi:'  # device list entry: 'multi:<serial>,<serial>,...' = every UM232H board together
 ESPRESSIF_VID = 0x303A  # XIAO ESP32-C5 with c5_direct: over USB it speaks the Pico's protocol
 PKT_S = 64
 PKT_HDR = struct.Struct('<4IHH')  # magic, first sample index, link errors, packets dropped, channels, fs
@@ -37,7 +39,11 @@ def find_devices():
     """Pico ports, ESP32-C5 (c5_direct) ports, the Wi-Fi bridge, then the simulators.
     Each entry: (label, port or source name)."""
     found = list_ports.comports()
-    ports = [(f'Pico 2 via UM232H, USB 2.0 high-speed (32 ch @ 20 kHz) – {sn}', FIFO + sn) for sn in find_um232h()]
+    sns = find_um232h()
+    ports = [(f'Pico 2 via UM232H, USB 2.0 high-speed (32 ch @ 20 kHz) – {sn}', FIFO + sn) for sn in sns]
+    if len(sns) > 1:  # all boards together: board 1 first (A-000...), the next board's channels follow
+        ports.insert(0, (f'{len(sns)} boards together, Pico 2 via UM232H (up to {32 * len(sns)} ch) – '
+                         + ' + '.join(sns), MULTI + ','.join(sns)))
     ports += [(f'Pico 2 – {p.device}', p.device) for p in found if p.vid == PICO_VID]
     ports += [(f'ESP32-C5 direct, USB (32 ch: max 15 kHz) – {p.device}', p.device) for p in found if p.vid == ESPRESSIF_VID]
     return ports + [('Wi-Fi (ESP32-C5 bridge or direct) – join "Nuemec-C5" first', WIFI), (SIM16, SIM16), (SIM32, SIM32)]
@@ -112,6 +118,7 @@ class Source:
 
 class PicoSource(Source):
     """The Pico over USB serial. Subclasses replace the transport (_open/_write/_read/_flush_input/_close)."""
+    go = None  # MultiSource: a barrier, so every board gets "streamz" at the same moment
 
     def __init__(self, port, fs=None):
         super().__init__()
@@ -191,6 +198,11 @@ class PicoSource(Source):
             if f'@ {int(self.want_fs)} Hz'.encode() not in reply:
                 self.stats['message'] = f'the device did not confirm {int(self.want_fs)} Hz: {reply[-120:]!r}'
         self._flush_input()
+        if self.go is not None:
+            try:
+                self.go.wait(10)
+            except threading.BrokenBarrierError:
+                pass
         self._write(b'streamz\n')  # losslessly compressed; every block is CRC-checked after decoding
         buf = bytearray()
         expected = None
@@ -236,7 +248,10 @@ class PicoSource(Source):
                         self.stats['crc_fail'] += 1
                         continue
                     if (nch, fs) != (self.nch, self.fs):
-                        self.nch, self.fs, expected = nch, fs, None
+                        # with other boards, blocks lost at the very start must also become a gap (sample counts
+                        # are matched across boards); a large first index is a packet of an old stream, not a loss
+                        first = self.go is not None and self.nch is None and sidx < fs
+                        self.nch, self.fs, expected = nch, fs, 0 if first else None
                     if expected is not None and sidx > expected:  # lost blocks: fill with baseline
                         gap = sidx - expected
                         self.stats['gaps'] += gap // PKT_S
@@ -452,6 +467,72 @@ class WifiSource(PicoSource):
             if len(out) > 32768:
                 break
         return bytes(out)
+
+
+class MultiSource(Source):
+    """Several boards at once (each a Pico + UM232H): their channels side by side in the order given (board 1
+    first: A-000..., the next board's channels follow), the TTL inputs of board k (0, 1, ...) on bits 2k and 2k+1.
+    All boards get "streamz" at the same moment and samples are matched by count from there (lost blocks are
+    filled with baseline on each board, so counts stay matched). The boards are NOT sample-synchronous: each Pico
+    runs on its own crystal, so they start a few ms apart and drift by tens of ppm (~0.1 s per hour). Timing
+    across boards needs a TTL pulse wired to every board (saved per board) to realign it."""
+
+    def __init__(self, parts):
+        super().__init__()
+        self.parts = parts
+        self.names = [getattr(p, 'sn', f'board {i + 1}') for i, p in enumerate(parts)]
+        self.go = threading.Barrier(len(parts))
+        for p in parts:
+            p.go = self.go
+        self.ndin = 2 * len(parts)  # TTL inputs saved: 2 per board
+        self.ports = None           # channels of each board, once all are streaming
+
+    def start(self):
+        for p in self.parts:
+            p.start()
+        super().start()
+
+    def stop(self):
+        self.go.abort()
+        super().stop()
+        for p in self.parts:
+            p.stop()
+
+    def _run(self):
+        held = [(np.empty((0, 0), np.uint16), np.empty(0, np.uint8)) for _ in self.parts]
+        dt = np.uint8 if len(self.parts) <= 4 else np.uint16
+        st = self.stats
+        while not self._stop.wait(0.01):
+            for i, p in enumerate(self.parts):
+                raw, din = p.read()
+                if len(raw):
+                    r0, d0 = held[i]
+                    held[i] = ((np.concatenate([r0, raw]), np.concatenate([d0, din])) if r0.shape[1] == raw.shape[1]
+                               else (raw, din))  # first data, or the board changed its channels: start again
+            ps = [p.stats for p in self.parts]
+            for k in ('link_errors', 'dropped', 'gaps', 'crc_fail', 'mbps'):
+                st[k] = sum(s[k] for s in ps)
+            st['ratio'] = sum(s['ratio'] for s in ps) / len(ps)
+            st['message'] = '  |  '.join(f'{n}: {s["message"]}' for n, s in zip(self.names, ps) if s['message'])
+            if not all(p.alive for p in self.parts):
+                break  # a board stopped (cannot open, unplugged): its message says why
+            if any(p.nch is None for p in self.parts):
+                continue
+            if len({p.fs for p in self.parts}) > 1:
+                st['message'] = 'the boards report different sample rates: ' + st['message']
+                continue
+            n = min(len(h[0]) for h in held)
+            if not n:
+                continue
+            raw = np.concatenate([h[0][:n] for h in held], axis=1)
+            din = np.zeros(n, dt)
+            for i, h in enumerate(held):
+                din |= h[1][:n].astype(dt) << dt(2 * i)
+            self.ports = [h[0].shape[1] for h in held]
+            self.fs = self.parts[0].fs
+            self.nch = raw.shape[1]  # last: the window reconfigures once nch is set
+            self.q.put((raw, din))
+            held = [(h[0][n:], h[1][n:]) for h in held]
 
 
 class SimSource(Source):

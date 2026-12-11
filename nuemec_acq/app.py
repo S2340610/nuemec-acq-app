@@ -18,8 +18,8 @@ from .panels import ISI, PSTH, NumBox, SpikeScope, Spectrum
 from .proc_window import ProcessingWindow
 from .quality import Quality
 from .rhs import RhsWriter
-from .sources import (FIFO, SIM16, SIM32, WIFI, FifoSource, PicoSource, SimSource, WifiSource, find_devices,
-                      upper_cutoff)
+from .sources import (FIFO, MULTI, SIM16, SIM32, WIFI, FifoSource, MultiSource, PicoSource, SimSource, WifiSource,
+                      find_devices, upper_cutoff)
 
 UV = 0.195
 MAX_WINDOW_S = 10
@@ -230,6 +230,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.filterbox.fs = fs  # validity checks at this sample rate
         self._rebuild_filter()
         chips = 'two RHS2116' if nch == 32 else 'one RHS2116'
+        ports = getattr(self.source, 'ports', None)
+        if ports:  # several boards
+            chips = f'{len(ports)} boards: ' + ' + '.join(f'{p} ch' for p in ports)
         self.lbl_cfg.setText(f'{nch} ch ({chips}) @ {fs / 1000:g} kHz, upper cutoff {upper_cutoff(fs) / 1000:g} kHz')
         if self.proc is not None and self.proc.isVisible():
             self.proc.configure(nch, fs)
@@ -243,6 +246,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.source = SimSource(16 if port == SIM16 else 32, rate)
             elif port == WIFI:
                 self.source = WifiSource(rate)
+            elif port.startswith(MULTI):
+                self.source = MultiSource([FifoSource(sn, rate) for sn in port[len(MULTI):].split(',')])
             elif port.startswith(FIFO):
                 self.source = FifoSource(port[len(FIFO):], rate)
             else:
@@ -280,7 +285,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.rec_filters = [self.fspec.describe()] if self.rec_filtered else []
             note = (f'Nuemec Acquisition {__version__}, source: {self.source_name}'
                     + (f', filtered: {self.rec_filters[0]}' if self.rec_filtered else ''))
-            self.writer = RhsWriter(self.rec_path, self.fs, self.nch, note, upper_cutoff(self.fs))
+            self.writer = RhsWriter(self.rec_path, self.fs, self.nch, note, upper_cutoff(self.fs),
+                                    getattr(self.source, 'ndin', 2))
             self.rec_t0 = time.time()
             self.rec_gaps0 = self.source.stats['gaps']
             self.rec_err0 = self.source.stats['link_errors']
@@ -297,6 +303,15 @@ class MainWindow(QtWidgets.QMainWindow):
                         gaps_filled_64_samples=st.get('gaps', 0) - self.rec_gaps0,
                         link_errors=st.get('link_errors', 0) - self.rec_err0, app_version=__version__,
                         saved='filtered' if self.rec_filtered else 'raw')
+            if getattr(self.source, 'ports', None):  # several boards: which channels and TTL inputs are whose
+                a, meta['boards'] = 0, []
+                for k, (sn, n_ch) in enumerate(zip(self.source.names, self.source.ports)):
+                    meta['boards'].append(dict(serial=sn, channels=f'A-{a:03d} to A-{a + n_ch - 1:03d}',
+                                               ttl=f'DIGITAL-IN-{2 * k + 1:02d}, DIGITAL-IN-{2 * k + 2:02d}'))
+                    a += n_ch
+                meta['boards_note'] = ('boards matched by sample count from a common start; not sample-synchronous '
+                                       '(own crystals: start a few ms apart, drift tens of ppm); realign with a TTL '
+                                       'pulse wired to every board')
             if self.rec_filtered:  # causal filter as on screen; every filter used, in order
                 meta['filter'] = self.rec_filters
             if 'stall_log' in st:  # Wi-Fi: pauses of the live stream (> 0.2 s) during the recording
