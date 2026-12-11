@@ -42,8 +42,8 @@ def find_devices():
     sns = find_um232h()
     ports = [(f'Pico 2 via UM232H, USB 2.0 high-speed (32 ch @ 20 kHz) – {sn}', FIFO + sn) for sn in sns]
     if len(sns) > 1:  # all boards together: board 1 first (A-000...), the next board's channels follow
-        ports.insert(0, (f'{len(sns)} boards together, Pico 2 via UM232H (up to {32 * len(sns)} ch) – '
-                         + ' + '.join(sns), MULTI + ','.join(sns)))
+        ports.append((f'{len(sns)} boards together, Pico 2 via UM232H (up to {32 * len(sns)} ch) – '
+                      + ' + '.join(sns), MULTI + ','.join(sns)))
     ports += [(f'Pico 2 – {p.device}', p.device) for p in found if p.vid == PICO_VID]
     ports += [(f'ESP32-C5 direct, USB (32 ch: max 15 kHz) – {p.device}', p.device) for p in found if p.vid == ESPRESSIF_VID]
     return ports + [('Wi-Fi (ESP32-C5 bridge or direct) – join "Nuemec-C5" first', WIFI), (SIM16, SIM16), (SIM32, SIM32)]
@@ -494,9 +494,13 @@ class MultiSource(Source):
 
     def stop(self):
         self.go.abort()
-        super().stop()
         for p in self.parts:
-            p.stop()
+            p._stop.set()  # all boards at once, then wait at most as long as for one board
+        super().stop()
+        end = time.perf_counter() + 2
+        for p in self.parts:
+            if p._thread:
+                p._thread.join(timeout=max(0.0, end - time.perf_counter()))
 
     def _run(self):
         held = [(np.empty((0, 0), np.uint16), np.empty(0, np.uint8)) for _ in self.parts]
